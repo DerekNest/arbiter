@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+google-genai
+python-dotenv
+httpx
+aiohttp
+pandas
+numpy
+torch
+pyarrow
+scikit-learn
+yfinance
