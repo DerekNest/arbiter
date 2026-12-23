@@ -439,7 +439,10 @@ export default function App() {
             es.onmessage = (e) => {
                 try {
                     const brief = JSON.parse(e.data)
-                    setBriefs(prev => [brief, ...prev].slice(0, MAX_BRIEFS))
+                    // the server replays its history on every reconnect
+                    setBriefs(prev => prev.some(b => b.signal_id === brief.signal_id)
+                        ? prev
+                        : [brief, ...prev].slice(0, MAX_BRIEFS))
                     setSelected(brief)
                 } catch (err) {
                     console.error('[SSE] parse error', err)

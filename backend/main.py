@@ -15,14 +15,14 @@ from google import genai
 from google.genai import types
 
 from emitter import StatArbEmitter
-from orchestrator import ttl_join_consumer, SYSTEM_PROMPT
+from orchestrator import ttl_join_consumer
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
 )
 
-client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+client: genai.Client | None = None   # created at startup, so importing needs no key
 
 app = FastAPI(title="Arbiter", version="1.0.0")
 app.add_middleware(
@@ -33,14 +33,19 @@ app.add_middleware(
 )
 
 signal_queue: asyncio.Queue = asyncio.Queue()
-brief_queue: asyncio.Queue = asyncio.Queue()
+subscribers: set[asyncio.Queue] = set()   # one queue per connected SSE client
 brief_history: collections.deque = collections.deque(maxlen=50)
 _contract_cache: list[dict] = []
 
 
 @app.on_event("startup")
 async def startup():
-    global _contract_cache
+    global _contract_cache, client
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GOOGLE_API_KEY is not set. Copy .env.example to .env and add a Gemini key.")
+    client = genai.Client(api_key=api_key)
+
     from polymarket import refresh_cache, get_contract_cache
     await refresh_cache()
     _contract_cache = get_contract_cache()
@@ -50,7 +55,8 @@ async def startup():
 
     async def on_brief_ready(brief: dict):
         brief_history.append(brief)
-        await brief_queue.put(brief)
+        for queue in subscribers:
+            queue.put_nowait(brief)
 
     asyncio.create_task(
         ttl_join_consumer(signal_queue, client, on_brief_ready)
@@ -60,13 +66,17 @@ async def startup():
 @app.get("/briefs")
 async def stream_briefs():
     async def event_generator():
-        # replay history immediately to new connections
-        for brief in list(brief_history):
-            yield f"data: {json.dumps(brief, default=str)}\n\n"
-        # then stream live briefs as they arrive
-        while True:
-            brief = await brief_queue.get()
-            yield f"data: {json.dumps(brief, default=str)}\n\n"
+        queue: asyncio.Queue = asyncio.Queue()
+        # replay history first, then stream live briefs as they arrive
+        for brief in brief_history:
+            queue.put_nowait(brief)
+        subscribers.add(queue)
+        try:
+            while True:
+                brief = await queue.get()
+                yield f"data: {json.dumps(brief, default=str)}\n\n"
+        finally:
+            subscribers.discard(queue)
 
     return StreamingResponse(
         event_generator(),
@@ -128,6 +138,7 @@ delta: 1.5=strongly confirms directional thesis, 1.0=related but oblique, 0.5=co
 async def health():
     return {
         "status": "ok",
-        "brief_queue_depth": brief_queue.qsize(),
+        "sse_clients": len(subscribers),
+        "briefs_in_history": len(brief_history),
         "signal_queue_depth": signal_queue.qsize(),
     }

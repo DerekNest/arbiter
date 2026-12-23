@@ -1,7 +1,26 @@
 # arbiter
 ### stat arb × prediction market signal engine
 
-> an agentic system that exploits the information lag between decentralized prediction markets and equity spread pricing, using gemini flash as the core reasoning layer.
+[![ci](https://github.com/DerekNest/arbiter/actions/workflows/ci.yml/badge.svg)](https://github.com/DerekNest/arbiter/actions/workflows/ci.yml)
+
+> a hackathon prototype in which a gemini flash agent compares equity pair signals with related polymarket contracts and writes a short trade brief about where they disagree.
+
+built solo in april 2026 for the devfest washu fintech track.
+
+---
+
+## status and limitations
+
+this is a prototype. it has never been backtested, and nothing in this repo shows that it makes money.
+
+- **the main idea is an untested hypothesis.** the project asks whether prediction markets react to macro news before equity spreads do. nothing here measures that.
+- **the signal feed is simulated.** the emitter picks a random pair from the csv every 45 seconds or so and draws a random z-score with `|z|` between 1.8 and 3.8. the widen or narrow label is a coin flip. the agent then looks up the real 40-day z-score from yahoo finance prices, which is often much smaller than the simulated one.
+- **the pre-signal panel uses placeholder z-scores.** `_mock_current_zscore()` returns a random number for each pair. the polymarket contracts and probabilities in the panel are real.
+- **the pairs come from an early screen.** the [StatisticalArbitrageEngine](https://github.com/DerekNest/StatisticalArbitrageEngine) repo that produced them has since withdrawn its published backtest results and now reports no demonstrated edge. 7 of the 32 pairs have a cointegration p-value above 0.05, and one has a negative hedge ratio.
+- **the sigmoid constants are set by hand.** the center of 2.2 matches the default entry z-score in the screening repo. the steepness of 1.5 was picked by hand. neither was fitted to outcomes, so `P_implied` is a score between 0 and 1 and has not been calibrated as a probability.
+- **the two probabilities describe different events.** `P_poly` is the chance that a contract resolves yes. `P_implied` is a rescaled z-score. their difference is a way to rank disagreement, and it is not an expected return.
+- **contract matching is word overlap.** tf-idf can link a question about rate cuts to a contract about rate increases. it also makes weak matches when no relevant contract is open.
+- **gemini writes the final json.** the probabilities, signal type and edge text in a brief are the model's own output. the code checks them with a few simple rules and does not recompute them.
 
 ---
 
@@ -11,9 +30,9 @@ traditional statistical arbitrage asks: *will this spread revert?*
 
 arbiter asks: *does the prediction market agree?*
 
-when an equity pair spread crosses a z-score threshold, arbiter fires a gemini flash agent that searches polymarket for a semantically linked macro contract, computes the implied probability from both markets, and synthesizes a bloomberg-style trade brief quantifying the exact disagreement between what equity markets and prediction markets are pricing.
+for each pair signal, arbiter runs a gemini flash agent that searches polymarket for a related macro contract, scores the spread with a sigmoid, and writes a trade brief that describes the gap between the two.
 
-**the core insight:** polymarket aggregates informed macro opinion faster than equity prices fully adjust. the gap between `P_poly` and `P_implied` is the alpha.
+**the hypothesis:** polymarket may absorb macro news faster than equity spreads do. if so, a gap between `P_poly` and `P_implied` could carry information about where the spread goes next.
 
 ---
 
@@ -21,26 +40,18 @@ when an equity pair spread crosses a z-score threshold, arbiter fires a gemini f
 
 ### 1. the pair universe
 
-the 32 cointegrated pairs in `live_ranked_pairs.csv` were produced by a full statistical screen across the S&P 500 universe. see the [cointegration screening repo →](https://github.com/yourusername/your-statarb-repo) for the full methodology.
+`backend/live_ranked_pairs.csv` holds 32 pairs in utilities, financials, insurance, real estate, homebuilders and energy. they were exported from the [StatisticalArbitrageEngine](https://github.com/DerekNest/StatisticalArbitrageEngine) repo, which documents the current screening method.
 
-**screening pipeline:**
-- **engle-granger cointegration test** — `coint_pvalue < 0.05` required
-- **hurst exponent** — `hurst_exp < 0.5` confirms mean reversion. below `0.20` = HIGH quality tier
-- **half-life of mean reversion** — fit from ornstein-uhlenbeck process. determines position holding window and pre-signal time-to-dislocation estimate. if a spread hasn't reverted within the half-life window, the agent triggers a thesis invalidation flag
-- **hedge ratio** — OLS regression β from `log(P_y) = β·log(P_x) + ε`
-- **correlation filter** — pearson > 0.70 required
-- **composite score** — weighted combination of all above, normalized to [0,1]
-
-result: 32 sector-diversified pairs across utilities, financials, insurance, real estate, homebuilders, and energy.
+each row has a score, an engle-granger p-value, a half-life, a hedge ratio, a hurst exponent, a correlation and a spread standard deviation. arbiter tags a pair `HIGH` quality when its hurst exponent is below 0.20 and its p-value is below 0.01, and `CONDITIONAL` otherwise.
 
 ---
 
 ### 2. the agentic loop
 
-each signal triggers a gemini flash tool-calling loop, manually managed with a hard cap of 8 iterations:
+each signal starts a gemini flash tool-calling loop that runs at most 8 tools:
 
 ```
-signal (z-score breach)
+signal (simulated z-score)
         │
         ▼
 get_spread_metrics(ticker_a, ticker_b)
@@ -48,9 +59,9 @@ get_spread_metrics(ticker_a, ticker_b)
         │
         ▼
 get_market_odds(query)
-→ TF-IDF cosine similarity across 200 active polymarket contracts
-→ similarity < 0.30: sector macro fallbacks fire
-→ no match: NO_MARKET_LINK brief built in python, gemini skipped
+→ TF-IDF cosine similarity across up to 200 active polymarket contracts
+→ similarity < 0.35: sector macro fallback queries are tried
+→ still no match: a NO_MARKET_LINK brief is built in python and gemini is skipped
         │
         ▼
 get_news_context(equity_context, market_question)
@@ -69,28 +80,24 @@ synthesize trade brief JSON
 → thesis + edge_quantification + risk + plain-english tldr
 ```
 
-**forced synthesis fallback:** when the 8-call cap is hit, a final `generate_content` call fires with `tools=[]` — a brief is always produced.
+when the cap is reached, one last `generate_content` call with tools turned off asks for the brief. if that answer is empty or is not valid json, the signal is dropped and logged.
 
 ---
 
 ### 3. the sigmoid bridge
-
-the core mathematical claim: polymarket probability and equity spread z-scores can be bridged through a context-weighted sigmoid.
 
 $$P_{implied} = \frac{1}{1 + e^{-1.5 \cdot \delta \cdot (|z| - 2.2)}}$$
 
 | parameter | meaning |
 |---|---|
 | `\|z\|` | absolute z-score of the spread |
-| `δ ∈ [0.5, 1.5]` | directional alignment score assigned by gemini |
-| `2.2` | centering constant — aligns with standard significance threshold |
-| `1.5` | steepness — controls how sharply conviction rises with z-score |
+| `δ ∈ [0.5, 1.5]` | directional alignment score assigned by gemini, clamped in code |
+| `2.2` | center, where the output is 0.5 |
+| `1.5` | steepness |
 
-**the edge:**
+the brief reports the gap between the two numbers:
 
 $$\text{edge} = P_{poly} - P_{implied}$$
-
-positive edge → polymarket is more confident than equity → trade in the direction polymarket implies.
 
 **delta assignment (gemini's primary judgment task):**
 
@@ -120,21 +127,21 @@ positive edge → polymarket is more confident than equity → trade in the dire
 │ stat arb     │ │  presignal       │
 │ emitter      │ │  scanner         │
 │              │ │                  │
-│ samples from │ │ scans polymarket │
-│ 32 ranked    │ │ contracts for    │
-│ pairs at 45s │ │ high-prob moves  │
-│ intervals    │ │ before equity    │
-│              │ │ fires            │
+│ random pair  │ │ links likely     │
+│ and random   │ │ polymarket       │
+│ z-score at   │ │ contracts to     │
+│ 45s          │ │ pairs by sector  │
+│ intervals    │ │ keyword          │
 └───────┬──────┘ └──────────────────┘
         │
 ┌───────▼──────────────────────────────────────────────────┐
 │              gemini flash orchestrator                     │
 │                                                           │
-│  TTL join consumer (asyncio.Queue)                        │
+│  TTL consumer (asyncio.Queue, drops signals over 60s old) │
 │  semaphore-gated concurrency (max 2 concurrent signals)   │
 │  exponential backoff retry (max 4 attempts, 15s base)     │
-│  hard tool-call cap (8 iterations per signal)             │
-│  forced synthesis fallback on cap hit                     │
+│  hard tool-call cap (8 per signal)                        │
+│  forced synthesis call on cap hit                         │
 └───────┬──────────────────────────────────────────────────┘
         │
 ┌───────▼──────────────────────────────────────────────────┐
@@ -144,91 +151,58 @@ positive edge → polymarket is more confident than equity → trade in the dire
 │              │               │                           │
 │ yfinance     │ gamma API     │ newsapi.org               │
 │ live spread  │ TF-IDF cosine │ gemini flash              │
-│ computation  │ similarity    │ summarization             │
-│ z-score      │ semantic      │ sentiment +               │
-│ hedge ratio  │ contract      │ key themes                │
-│ half-life    │ matching      │                           │
+│ z-score      │ similarity    │ summarization             │
+│              │ contract      │ sentiment +               │
+│              │ matching      │ key themes                │
 └──────────────┴───────────────┴───────────────────────────┘
 ```
 
 ---
 
-## novel features
+## other features
 
-### pre-signal panel — poly leads equity
+### pre-signal panel
 
-the architectural inversion that differentiates arbiter. instead of waiting for equity z-scores to fire, the pre-signal scanner continuously monitors polymarket contracts and surfaces pairs where:
+the panel turns the usual order around. it starts from polymarket contracts and lists pairs where:
 
-- polymarket conviction is high (`probability ≥ 0.55`)
-- the contract maps to the pair's sector
-- the equity z-score hasn't triggered yet (`|z| < 1.8`)
+- the contract is priced at 0.55 or higher
+- the question contains at least two keywords for the pair's sector
+- the pair's z-score is below 1.8 (this z-score is a random placeholder today)
 
-estimated time-to-dislocation: `est_days = half_life / 2`
+the time estimate shown is `half_life / 2`, which is a rule of thumb. the list is sorted by
 
-pre-signal strength score:
 ```
 strength = 0.4 × P_poly + 0.4 × pair_score + 0.2 × z_headroom
 ```
 
+and these weights were also chosen by hand.
+
 ### gemini multimodal vision
 
-the `/analyze-image` endpoint accepts chart screenshots, earnings slides, or news images. gemini's vision model extracts:
-
-- `sentiment` — bullish | bearish | neutral
-- `catalyst` — specific macro event identified
-- `affected_sectors` — list of impacted sectors
-- `suggested_delta` — 0.5 | 1.0 | 1.5
-- `confidence` — HIGH | MEDIUM | LOW
-
-the suggested delta maps directly to the orchestrator's delta assignment scale, allowing visual market data to inform conviction scoring without manual intervention.
+the `/analyze-image` endpoint accepts chart screenshots, earnings slides, or news images. gemini returns a sentiment, a catalyst, the affected sectors, a suggested delta (0.5, 1.0 or 1.5) and a confidence level. the result is shown in the ui and is not fed back into the agent.
 
 ### sector-based macro fallbacks
 
-when no polymarket contract clears the similarity threshold, the orchestrator pivots to pre-baked sector queries:
+when no polymarket contract clears the similarity threshold, the orchestrator tries a short list of queries for the pair's sector from `SECTOR_MACRO_QUERIES` in `polymarket.py`, for example "Will the Fed cut rates in 2026?" for financials.
 
-```python
-SECTOR_MACRO_QUERIES = {
-    "financials":  ["Will the Fed cut rates in 2026?", "US bank regulation 2026", ...],
-    "utilities":   ["Will the Fed cut rates in 2026?", "US energy regulation 2026", ...],
-    "realestate":  ["Will the Fed cut rates in 2026?", "US housing market crash", ...],
-    "energy":      ["oil price 2026", "OPEC production cut", ...],
-}
-```
+### checks on the model's output
 
-### forced synthesis fallback
+`validate_directional_consistency()` runs on every brief gemini writes:
 
-when the 8-iteration tool-call cap is hit, rather than returning null, the orchestrator fires a final `generate_content` call with `tools=[]` and an explicit synthesis prompt — a brief is always produced, even under adversarial tool-loop conditions.
-
----
-
-## suppression logic
-
-two layers prevent low-quality signals from reaching the desk:
-
-**quantitative guard** (`validate_directional_consistency()`):
-- `p_poly < 0.3` and `p_imp < 0.3` → forced `NO_TRADE`
-- sigmoid saturation (`p_imp < 0.05` or `> 0.95`) → confidence forced to `LOW`
-- directional disagreement between markets → confidence downgraded
-
-**threshold suppression:**
-- emitter only fires signals with `|z| > 1.8`
-- below this threshold the dislocation is not statistically significant
-
-**half-life defense:**
-- if a spread hasn't reverted within the half-life window, the agent triggers a thesis invalidation flag
-- the half-life is the empirically derived exit clock — not an arbitrary timeout
+- `P_poly` and `P_implied` both below 0.15: the signal is forced to `NO_TRADE`
+- one above 0.5 and the other below 0.5: confidence is set to `LOW` and a note is added to the risk text
 
 ---
 
 ## concurrency and rate limiting
 
-designed to operate within gemini free-tier limits (15 RPM):
+the defaults were chosen for the gemini free tier, which allowed 15 requests per minute when this was written:
 
 | setting | value |
 |---|---|
 | max concurrent signals | 2 (semaphore-gated) |
 | emit interval | 45s ± 5s jitter |
-| retry attempts | 4 with exponential backoff |
+| attempts per gemini call | 4 with exponential backoff |
 | base retry delay | 15s, capped at 90s |
 | brief history buffer | 50 briefs (replayed to new SSE connections) |
 
@@ -244,29 +218,35 @@ designed to operate within gemini free-tier limits (15 RPM):
 | ai | google gemini flash (google-genai SDK) |
 | equity data | yfinance |
 | prediction markets | polymarket gamma API |
-| semantic search | TF-IDF cosine similarity |
+| contract matching | TF-IDF cosine similarity |
 | news | newsapi.org + gemini flash summarization |
-| pair screening | engle-granger, hurst exponent, ornstein-uhlenbeck |
 
 ---
 
 ## running locally
 
+you need python 3.12 or later, node 22 or later, and a gemini api key. a newsapi key is optional, and without one the news tool returns a neutral placeholder.
+
 ```bash
-# backend
+cp .env.example .env      # then add your keys
+
+# backend, in one terminal
 cd backend
 pip install -r requirements.txt
 python -m uvicorn main:app --reload --port 8000
 
-# frontend
-npm install
+# frontend, in another terminal, then open http://localhost:5173
+cd frontend
+npm ci
 npm run dev
 ```
 
-**.env:**
-```
-GOOGLE_API_KEY=your_gemini_key
-NEWS_API_KEY=your_newsapi_key
+**tests** use a fake gemini client and need no network or keys:
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest
 ```
 
 ---
@@ -275,37 +255,28 @@ NEWS_API_KEY=your_newsapi_key
 
 ```
 arbiter/
+├── .env.example
+├── .github/workflows/ci.yml # backend tests and frontend build
 ├── backend/
 │   ├── main.py              # fastapi app, SSE streaming, startup
 │   ├── orchestrator.py      # gemini agentic loop, tool dispatch, retry logic
-│   ├── emitter.py           # stat arb signal emitter from ranked pairs
-│   ├── polymarket.py        # gamma API client, TF-IDF semantic search
+│   ├── emitter.py           # simulated signal feed from the ranked pairs
+│   ├── polymarket.py        # contract cache and lookup, sector fallback queries
 │   ├── presignal.py         # polymarket-first pre-signal scanner
-│   ├── spread.py            # live spread computation via yfinance
+│   ├── spread.py            # live spread z-score via yfinance
 │   ├── news.py              # newsapi fetch + gemini summarization
 │   ├── semantic.py          # TF-IDF vectorizer, cosine similarity
-│   ├── scan_agent.py        # polymarket market discovery and filtering
-│   ├── data_pipeline.py     # welford online normalization, feature windowing
-│   ├── tcn_model.py         # temporal convolutional network (TCN)
-│   └── live_ranked_pairs.csv
-├── src/
-│   ├── app.jsx              # root layout, SSE connection, state management
-│   ├── SignalFeed.jsx        # left panel signal list
-│   ├── TradeBrief.jsx       # main brief display
-│   ├── AlphaScatter.jsx     # disagreement scatter plot
-│   ├── PreSignalPanel.jsx   # pre-signal queue
-│   └── ImageAnalysis.jsx    # gemini vision upload panel
-└── README.md
+│   ├── scan_agent.py        # gamma API client and market filters
+│   ├── live_ranked_pairs.csv
+│   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   └── tests/
+└── frontend/
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js       # dev server, proxies api calls to :8000
+    └── src/
+        ├── app.jsx          # the whole ui: feed, brief, scatter, pre-signals, vision
+        ├── main.jsx
+        └── index.css
 ```
-
----
-
-## pair universe source
-
-the 32 cointegrated pairs were generated by a separate statistical arbitrage screening pipeline. full methodology including the engle-granger implementation, hurst exponent calculation, and ornstein-uhlenbeck half-life fitting available at:
-
-**[→ cointegration screening repo](https://github.com/DerekNest/StatisticalArbitrageEngine)**
-
----
-
-## built for devfest washu 2026 · fintech track
