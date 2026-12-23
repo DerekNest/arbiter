@@ -1,5 +1,5 @@
 """
-backend/tools/polymarket.py  —  polymarket cache layer for arbiter
+backend/polymarket.py  —  polymarket cache layer for arbiter
 
 two responsibilities:
   1. refresh_cache(): called once at FastAPI startup via main.py @app.on_event("startup").
@@ -63,9 +63,9 @@ async def refresh_cache() -> None:
     called once at startup from main.py. uses PolymarketScanner.fetch_qualified()
     which applies the full filter stack from scan_agent.py:
       - price filter:   [0.15, 0.85]   — excludes near-resolved markets
-      - volume filter:  > $75k 24h     — ensures meaningful tape exists
+      - volume filter:  > $5k 24h      — ensures meaningful tape exists
       - expiry filter:  > 24h from now — avoids flash/settlement markets
-      - category filter: politics | crypto | elections
+      - category filter: ALLOWED_TAGS in scan_agent.py, when gamma returns tags
 
     we do NOT call enrich_with_books() here — book depth enrichment requires
     a yes_token_id per-market CLOB fetch and adds ~10s of latency at startup.
