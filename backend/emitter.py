@@ -1,8 +1,9 @@
 """
 emitter.py — seeds stat arb signals from live_ranked_pairs.csv
 
-uses real cointegrated pairs with actual half-lives, hedge ratios, and sector
-metadata from the cointegration scan. signal_quality is tiered by hurst exponent
+the pairs and their half-lives, hedge ratios and sectors come from the cointegration
+scan. the z-scores and spread_action are random: this is a demo feed that exercises
+the agent, and it does not watch live spreads. signal_quality is tiered by hurst exponent
 and coint_pvalue so the orchestrator can pass quality context to gemini.
 """
 

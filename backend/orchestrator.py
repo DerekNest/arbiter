@@ -41,7 +41,7 @@ TOOL EXECUTION PROTOCOL:
 
 1. Call get_spread_metrics to retrieve current z-score, spread mean, standard deviation, and pair metadata.
 
-2. Call get_market_odds with the pair context to identify linked Polymarket contracts. If no match scores above 0.40 semantic similarity, set signal_type to "NO_MARKET_LINK" and halt.
+2. Call get_market_odds with the pair context to identify linked Polymarket contracts. If no match scores above 0.35 semantic similarity, set signal_type to "NO_MARKET_LINK" and halt.
 
 3. Call get_news_context with both the equity pair ticker context and the matched Polymarket question to retrieve compressed news signal.
 
@@ -210,21 +210,39 @@ def _generate_with_retry(
     return None
 
 
+# ── Sigmoid bridge ────────────────────────────────────────────────
+
+# hand-set constants, not fitted to any data. 2.2 is the default entry z-score in
+# the StatisticalArbitrageEngine repo.
+BRIDGE_CENTER    = 2.2
+BRIDGE_STEEPNESS = 1.5
+DELTA_MIN, DELTA_MAX = 0.5, 1.5
+
+
+def implied_equity_probability(z_score: float, delta: float) -> float:
+    """maps |z| to (0, 1). delta comes from the model, so it is clamped to its range."""
+    delta = min(max(delta, DELTA_MIN), DELTA_MAX)
+    return 1.0 / (1.0 + math.exp(-BRIDGE_STEEPNESS * delta * (abs(z_score) - BRIDGE_CENTER)))
+
+
 # ── Directional consistency guard ─────────────────────────────────
 
 def validate_directional_consistency(brief: dict) -> dict:
-    p_poly    = brief.get("polymarket_probability", 0.5)
-    p_imp     = brief.get("implied_equity_probability", 0.5)
-    rationale = brief.get("rationale", {})
+    # the model may return null for any of these
+    p_poly    = brief.get("polymarket_probability")
+    p_imp     = brief.get("implied_equity_probability")
+    p_poly    = 0.5 if p_poly is None else p_poly
+    p_imp     = 0.5 if p_imp is None else p_imp
+    rationale = brief.get("rationale") or {}
 
     # Flag when equity and polymarket are pointing in opposite directions
     if p_poly > 0.5 and p_imp < 0.5:
         brief["confidence"] = "LOW"
-        rationale["risk"] = rationale.get("risk", "") + " [AUTO-FLAG: Equity bullish but polymarket bearish]"
+        rationale["risk"] = (rationale.get("risk") or "") + " [AUTO-FLAG: polymarket above 50%, equity below]"
 
     if p_poly < 0.5 and p_imp > 0.5:
         brief["confidence"] = "LOW"
-        rationale["risk"] = rationale.get("risk", "") + " [AUTO-FLAG: Polymarket bullish but equity bearish]"
+        rationale["risk"] = (rationale.get("risk") or "") + " [AUTO-FLAG: equity above 50%, polymarket below]"
 
     # Suppress entirely if both markets show very low conviction
     if p_poly < 0.15 and p_imp < 0.15:  # only suppress truly zero-conviction signals
@@ -239,7 +257,11 @@ def validate_directional_consistency(brief: dict) -> dict:
 def dispatch_tool(tool_name: str, tool_args: dict, signal: Optional[dict] = None) -> dict:
     if tool_name == "get_spread_metrics":
         from spread import get_spread_metrics
-        result = get_spread_metrics(**tool_args)
+        seeds = {}
+        # the csv hedge ratio only applies to the pair in the order it was fitted
+        if signal and all(tool_args.get(k) == signal.get(k) for k in ("ticker_a", "ticker_b")):
+            seeds = {k: signal[k] for k in ("hedge_ratio", "spread_std", "z_score") if k in signal}
+        result = get_spread_metrics(**{**seeds, **tool_args})
         if signal:
             for field in ("hedge_ratio", "spread_std", "half_life", "sector", "score"):
                 if field in signal and field not in result:
@@ -256,10 +278,7 @@ def dispatch_tool(tool_name: str, tool_args: dict, signal: Optional[dict] = None
         return get_news_context(**tool_args)
 
     elif tool_name == "compute_implied_equity_probability":
-        z = tool_args["z_score"]
-        d = tool_args["delta"]
-        # use abs(z) so both long and short spreads get meaningful probabilities
-        p = 1.0 / (1.0 + math.exp(-1.5 * d * (abs(z) - 2.2)))
+        p = implied_equity_probability(tool_args["z_score"], tool_args["delta"])
         return {"implied_probability": round(p, 4)}
 
     else:
@@ -285,7 +304,7 @@ def _parse_brief(raw_text: str, signal: dict, signal_id: str, forced: bool = Fal
             f"p_poly={brief.get('polymarket_probability')} "
             f"p_imp={brief.get('implied_equity_probability')} "
             f"confidence={brief.get('confidence')} "
-            f"contract={brief.get('polymarket_contract', {}).get('question', 'none')[:60]}"
+            f"contract={((brief.get('polymarket_contract') or {}).get('question') or 'none')[:60]}"
         )
         brief = validate_directional_consistency(brief)
         tag = " (forced synthesis)" if forced else ""
@@ -374,8 +393,8 @@ def run_agentic_loop(
         if response is None:
             return None
 
-        candidate = response.candidates[0]
-        parts      = candidate.content.parts
+        candidate = response.candidates[0] if response.candidates else None
+        parts     = (candidate.content.parts if candidate and candidate.content else None) or []
 
         text_parts = [p for p in parts if p.text]
         fn_parts   = [p for p in parts if p.function_call]
@@ -396,6 +415,13 @@ def run_agentic_loop(
         no_market_link = False
         for part in fn_parts:
             fc = part.function_call
+            if tool_call_count >= TOOL_CALL_CAP:
+                # one turn can request several calls. every call needs a response,
+                # so answer the ones over the cap without running them
+                response_parts.append(types.Part(function_response=types.FunctionResponse(
+                    name=fc.name, response={"error": "tool call cap reached"},
+                )))
+                continue
             tool_call_count += 1
             logger.info(
                 f"[{signal_id}] tool {tool_call_count}/{TOOL_CALL_CAP}: "
@@ -476,10 +502,10 @@ def run_agentic_loop(
     if response is None:
         return None
 
-    candidate = response.candidates[0]
+    candidate = response.candidates[0] if response.candidates else None
 
     # Guard: candidate with no content occurs when finish_reason is not STOP
-    if candidate.content is None or not candidate.content.parts:
+    if candidate is None or candidate.content is None or not candidate.content.parts:
         finish = getattr(candidate, "finish_reason", "unknown")
         logger.error(
             f"[{signal_id}] forced synthesis empty content "

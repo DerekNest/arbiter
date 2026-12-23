@@ -5,14 +5,13 @@ architectural inversion: instead of equity spread → polymarket confirmation,
 we scan polymarket contracts for large recent probability moves, then map
 those moves to cointegrated pairs that are exposed to the implied macro event.
 
-this is the novel claim: prediction market momentum predicts equity spread
-dislocations before they appear in price data, because polymarket aggregates
-informed macro opinion faster than equity prices fully adjust.
+the hypothesis, which nothing here tests: prediction market prices move before
+the equity spreads they are related to.
 
 a pre-signal fires when:
-  1. a polymarket contract has moved ≥ POLY_MOVE_THRESHOLD in 24h (estimated)
-  2. the contract semantically maps to at least one pair in the ranked pair universe
-  3. the current equity z-score for that pair is below ZSCORE_PRESIGNAL_CEIL
+  1. a polymarket contract is priced at or above POLY_PROB_MIN
+  2. the question contains at least two of the pair's sector keywords
+  3. the current equity z-score (a random placeholder, see _mock_current_zscore) for that pair is below ZSCORE_PRESIGNAL_CEIL
      (meaning the equity hasn't moved yet — the arb hasn't been closed)
 
 the half-life from the pair metadata gives an estimated time-to-dislocation
